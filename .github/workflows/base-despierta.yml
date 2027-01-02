@@ -1,0 +1,53 @@
+# Vigila la app gratis: consulta la base (para que Supabase no la pause), despierta el servidor de Render,
+# revisa que la página abra y que los precios estén al día, y guarda una copia de los precios en la rama respaldo-precios.
+# Si algo falla, la ejecución queda en rojo y GitHub avisa por correo. La clave es la publicable, la misma que ya es pública en la app.
+# GitHub apaga las tareas programadas de un repositorio público tras 60 días sin cambios: se vuelve a encender en la pestaña Actions.
+name: Mantener despierta la base
+on:
+  schedule:
+    - cron: '47 8 * * *'         # 3:47 a. m. en Colombia: el servidor despierta antes de que madruguen
+    - cron: '17 11,15,18,23 * * *' # 6:17 y 10:17 a. m., 1:17 y 6:17 p. m.
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/base-despierta.yml']
+permissions:
+  contents: write # solo para la copia de precios
+concurrency: base-despierta
+jobs:
+  consultar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Consultar la base directamente
+        run: |
+          for t in "municipios?select=codigo_dane,nombre" "precios_referencia?select=producto,precio_kg&limit=50" "ofertas?select=id&limit=20"; do
+            curl -fsS --retry 5 --retry-all-errors --retry-delay 15 -m 60 -o /dev/null -w '%{http_code}\n' -H "apikey: sb_publishable_N9lTUSA_3CUbQT29de7e1w_gnhHyNTa" "https://nhzumieyoaojubcmruwm.supabase.co/rest/v1/$t"
+          done
+      - name: Consultar la base a través del servidor
+        if: always()
+        run: |
+          for r in salud municipios precios ofertas; do
+            curl -fsS --retry 5 --retry-all-errors --retry-delay 20 -m 90 -o "$RUNNER_TEMP/$r.json" -w "$r %{http_code}\n" "https://ruta-campesina-api.onrender.com/api/$r"
+          done
+          jq -e '.base == true' "$RUNNER_TEMP/salud.json"
+      - name: Abrir la app
+        if: always()
+        run: curl -fsSL --retry 5 --retry-all-errors --retry-delay 15 -m 60 https://ruta-campesina.github.io/Ruta--Campesina/ | grep -q 'Ruta Campesina'
+      - name: Revisar que los precios estén al día
+        if: always()
+        run: |
+          curl -fsS --retry 3 --retry-all-errors -m 60 https://ruta-campesina-api.onrender.com/api/precios/estado | tee "$RUNNER_TEMP/estado.json"
+          ultima=$(jq -r .ultima "$RUNNER_TEMP/estado.json")
+          dias=$(( ($(date +%s) - $(date -d "$ultima" +%s)) / 86400 ))
+          echo; echo "Último precio: $ultima, hace $dias días"
+          test "$dias" -le 6 # el puente más largo, Semana Santa, deja unos 5 días sin boletín
+      - name: Guardar copia de los precios
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq 'sort_by(.producto, .plaza)' "$RUNNER_TEMP/precios.json" > "$RUNNER_TEMP/copia.json"
+          a=$(jq -r 'map(.fecha) | max' "$RUNNER_TEMP/copia.json")
+          url="repos/$GITHUB_REPOSITORY/contents/precios/$a.json"
+          if gh api "$url?ref=respaldo-precios" --silent 2>/dev/null; then echo "La copia del $a ya está"; exit 0; fi
+          gh api -X PUT "$url" -f branch=respaldo-precios -f message="Precios del $a (DANE, SIPSA)" -f content="$(base64 -w0 "$RUNNER_TEMP/copia.json")" --jq .content.path
